@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: image-exhibition
+    folder: Image Exhibition
+    type: file
+    options:
+      path: /etc/grafana/dashboards

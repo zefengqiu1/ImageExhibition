@@ -2,7 +2,7 @@
 
 Video Exhibition 是一个视频展示、搜索、热榜和用户行为埋点服务。后端基于 Spring Boot，对外提供视频列表、详情、搜索、管理、热榜和埋点 API；前端通过 Jenkins 构建后以 Nginx 容器部署。
 
-当前 Jenkins 部署使用 `prod-lite` 配置，重点提供前端、后端、MongoDB、Prometheus 和 Grafana 的轻量线上运行环境。`prod-lite` 会关闭 Redis、Kafka 和 Elasticsearch 自动配置，因此线上部署后的首要验证目标是前端访问、后端健康检查、MongoDB 数据接口和监控指标。
+Jenkins 使用 `prod-lite` 启动后端，依赖 MongoDB 和 Redis。Kafka 和 Elasticsearch 默认关闭。Prometheus 每 15 秒采集 Spring Boot、Redis Exporter 和自身的指标，Grafana 自动加载数据源和服务概览看板。
 
 ## 项目要点
 
@@ -13,7 +13,7 @@ Video Exhibition 是一个视频展示、搜索、热榜和用户行为埋点服
 - 视频热榜：基于浏览埋点更新 Redis ZSet，提供实时榜、日榜、周榜、月榜和历史榜。
 - 用户行为埋点：接收前端批量事件，将视频浏览事件写入热榜，并按事件类型转发到 Kafka。
 - 可观测性：集成 Spring Boot Actuator、Micrometer 和 Prometheus 指标暴露。
-- 容器化部署：通过 Jenkins 构建后端、前端镜像，并部署后端、前端、MongoDB、Prometheus 和 Grafana。
+- 容器化部署：通过 Jenkins 构建后端、前端镜像，并部署后端、前端、MongoDB、Redis、Redis Exporter、Prometheus 和 Grafana。
 
 ## 系统架构
 
@@ -113,7 +113,7 @@ Admin console
 
 - Maven：项目构建与依赖管理。
 - Docker：后端与前端服务镜像构建。
-- Docker Compose：本地编排 MongoDB、Redis、Kafka 和 Zookeeper。
+- Docker Compose：本地编排 MongoDB、Redis、Redis Exporter、Prometheus、Grafana、Kafka 和 Zookeeper。
 - Micrometer + Prometheus：应用指标采集。
 - JUnit 5 + Mockito：单元测试相关依赖。
 - Apache HttpClient 5：HTTP 客户端能力。
@@ -127,6 +127,9 @@ Admin console
 ├── docker-compose.yml
 ├── pom.xml
 ├── deploy
+│   ├── grafana             # 数据源和看板
+│   ├── monitoring.sh       # Jenkins 部署监控
+│   ├── check-monitoring.sh # 验证抓取结果
 │   └── prometheus
 │       └── prometheus.yml
 ├── src
@@ -273,45 +276,37 @@ TTL 策略：
 
 ## 本地运行
 
-### 环境要求
+### 本地启动轻量环境
 
-- JDK 17+
-- Maven 3.8+
-- Docker 与 Docker Compose
-- 本地或容器中的 MongoDB、Redis、Kafka、Elasticsearch
-
-### 启动依赖服务
+使用 JDK 17、Maven Wrapper、Docker 和 Docker Compose v2。在仓库根目录执行以下命令。首次启动前将 `GRAFANA_ADMIN_PASSWORD` 写入本地 `.env`，此文件不提交到 Git。如果本机 3000 端口已占用，可在该文件另起一行设置 `GRAFANA_PORT=3001`。
 
 ```bash
-docker compose up -d
+if [ ! -e .env ]; then
+  (umask 077 && echo "GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 20)" > .env)
+fi
+docker compose up -d mongo redis redis-exporter prometheus grafana
 ```
 
-当前 Compose 会启动：
-
-- `mongo`
-- `redis`
-- `zookeeper`
-- `kafka`
-
-Elasticsearch 当前没有放进 `docker-compose.yml`，需要本地单独启动，默认地址为 `http://localhost:9200`。
-
-### 启动后端
+首次使用空 MongoDB 卷时，等 MongoDB 就绪后初始化单节点副本集。已有副本集跳过这一步。
 
 ```bash
-./mvnw spring-boot:run
+docker compose exec mongo mongosh --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"localhost:27017"}]})'
 ```
 
-默认服务端口：
-
-```text
-http://localhost:8081
-```
-
-健康检查：
+在宿主机启动后端，保持 8081 端口可从 Docker 访问。
 
 ```bash
-curl http://localhost:8081/actuator/health
+REDIS_HOST=127.0.0.1 MONGO_URI='mongodb://127.0.0.1:27017/imageurl?directConnection=true' \
+  SPRING_PROFILES_ACTIVE=prod-lite ./mvnw spring-boot:run
 ```
+
+- 后端健康检查 <http://localhost:8081/actuator/health>，热榜 <http://localhost:8081/api/videos/rank/all>。
+- Prometheus 目标列表 <http://localhost:9090/targets>。Compose 通过 `host-gateway` 将 `backend` 指向宿主机。后端未启动时该目标显示 DOWN。
+- Grafana 服务概览 <http://localhost:3000/d/image-exhibition>。如果设置了 `GRAFANA_PORT`，按实际端口访问。初始用户名为 `admin`，初始密码取自 `.env`。已有数据卷沿用原密码。
+- [Spring Boot 3.x Statistics](http://localhost:3000/d/image-exhibition-spring-boot) 基于 [Grafana 20727 第 1 版](https://grafana.com/grafana/dashboards/20727-spring-boot-3-x-statistics/)，自动加载到 `Image Exhibition` 目录。项目版使用 MongoDB 连接池指标，保留手动导入版的独立 UID。Prometheus 为后端添加 `application=worker1` 和 `namespace=image-exhibition` 标签。修改应用名时请同步更新 `deploy/prometheus/prometheus.yml`。
+- Redis 和 MongoDB 使用项目独立数据卷。用 `docker compose down` 停止服务并保留数据。修改挂载的配置后执行 `docker compose restart prometheus grafana`。
+
+需要完整功能时，另行启动 Elasticsearch（默认 `http://localhost:9200`），执行 `docker compose up -d kafka`，再用默认配置运行 `./mvnw spring-boot:run`。
 
 ### 打包
 
@@ -337,7 +332,7 @@ docker build -t video-exhibition-backend .
 - Redis：`localhost:6379`
 - Elasticsearch：`localhost:9200`
 - Kafka：`localhost:9092`
-- Actuator 暴露：`management.endpoints.web.exposure.include=*`
+- Actuator 暴露：`management.endpoints.web.exposure.include=health,info,prometheus`
 - Prometheus 指标：`/actuator/prometheus`
 
 ### Jenkins 线上配置
@@ -350,15 +345,12 @@ Jenkins 流水线使用 `SPRING_PROFILES_ACTIVE=prod-lite` 启动后端容器，
 - MongoDB 地址通过环境变量 `MONGO_URI` 注入。
 - Actuator 只暴露 `health`、`info`、`prometheus`。
 - Elasticsearch 健康检查关闭。
-- Redis、Kafka、Elasticsearch 功能关闭：
+- Redis 默认地址为 `redis:6379`，支持 `REDIS_HOST`、`SPRING_DATA_REDIS_PORT`、`REDIS_PASSWORD`。Jenkins 使用内部网络和 AOF 数据卷，不发布 Redis 和 Exporter 端口。
+- Kafka 和 Elasticsearch 功能关闭。视频浏览事件直接更新 Redis 热榜。
 
-```properties
-feature.redis.enabled=false
-feature.kafka.enabled=false
-feature.elasticsearch.enabled=false
-```
+首次部署前在 Jenkins 中新增类型为 Secret text、ID 为 `grafana-admin-password` 的凭据。该值只用于新 Grafana 数据库的管理员初始化。首次从旧版迁移前请备份 Grafana 和 Prometheus 数据卷并核对镜像版本，避免降级。流水线会重建监控容器，复用原来的 `grafana_data` 卷和已有的 Prometheus 数据卷，并复制本次构建的配置。
 
-因此，使用 Jenkins 部署后的验证应优先覆盖基础服务和 MongoDB 数据接口。搜索、热榜、Kafka 埋点和 Elasticsearch 管理能力需要在启用对应依赖后再作为完整功能验收项。
+`deployment.yaml` 是独立的 Kubernetes 部署方式，包含后端依赖的 Redis 和 MongoDB，监控服务由 Compose 或 Jenkins 编排。
 
 ## Jenkins 部署后验证
 
@@ -379,6 +371,8 @@ docker logs --tail=100 frontend
 - `backend`
 - `frontend`
 - `mongo`
+- `image-exhibition-redis`
+- `redis-exporter`
 - `prometheus`
 - `grafana`
 
@@ -431,22 +425,13 @@ docker logs --tail=300 backend
 
 ### 6. 验证监控服务
 
-浏览器打开：
+监控端口只绑定部署主机的回环地址。可用 SSH 转发到开发机上未占用的端口。
 
-```text
-http://192.210.161.144:9090
-http://192.210.161.144:3000
+```bash
+ssh -N -L 19090:127.0.0.1:9090 -L 13000:127.0.0.1:3000 user@192.210.161.144
 ```
 
-Prometheus 中可查询：
-
-```text
-up
-http_server_requests_seconds_count
-jvm_memory_used_bytes
-```
-
-Grafana 默认账号通常为 `admin / admin`，首次登录后可能需要修改密码。
+打开 [Prometheus](http://127.0.0.1:19090/targets) 和 [Grafana 服务概览](http://127.0.0.1:13000/d/image-exhibition)。Prometheus 中 `up{job="backend"}`、`up{job="redis"}` 和 `redis_up{job="redis"}` 均应为 1。如果采集器在线但 `redis_up` 为 0，检查 Exporter 到 Redis 的连接。HTTP 图表过滤了 Actuator 流量，可以访问热榜接口产生样本，等待至少两次采集后查看。
 
 ## 已移除的复杂链路
 
@@ -464,6 +449,4 @@ Grafana 默认账号通常为 `admin / admin`，首次登录后可能需要修�
 ## 注意事项
 
 - 本地 MongoDB 默认 URI 带有 `replicaSet=rs0`，如果本地 MongoDB 未配置副本集，需要修改连接串或初始化副本集。
-- `prod-lite` 关闭了 Redis、Kafka 和 Elasticsearch，相关接口或能力需要在完整依赖启动后再验证。
-- `AnalyticsController` 当前只对 `video_view` 事件调用热榜记录逻辑，其他事件仅按事件类型写入对应 Kafka topic。
-- 当前 `pom.xml` 中 `spring-boot-starter-actuator` 出现了重复依赖，可后续清理。
+- 仅 `video_view` 事件会写入视频热榜。Kafka 关闭时不会转发事件。

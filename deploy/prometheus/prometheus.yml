@@ -7,3 +7,14 @@ scrape_configs:
     static_configs:
       - targets:
           - backend:8081
+        labels:
+          application: worker1
+          namespace: image-exhibition
+
+  - job_name: redis
+    static_configs:
+      - targets: ["redis-exporter:9121"]
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

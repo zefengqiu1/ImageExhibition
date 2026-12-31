@@ -2,7 +2,6 @@ services:
   # Zookeeper（Kafka 依赖）
   zookeeper:
     image: confluentinc/cp-zookeeper:7.6.1
-    container_name: zookeeper
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
@@ -13,9 +12,8 @@ services:
 
   mongo:
     image: mongo:latest
-    container_name: mongo
     ports:
-      - "27017:27017"
+      - "127.0.0.1:27017:27017"
     command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
     volumes:
       - mongo_data:/data/db
@@ -25,7 +23,6 @@ services:
   # Kafka
   kafka:
     image: confluentinc/cp-kafka:7.6.1
-    container_name: kafka
     depends_on:
       - zookeeper
     environment:
@@ -41,19 +38,59 @@ services:
     networks:
       - data_net
 
-  # Redis
   redis:
     image: redis:alpine3.22
-    container_name: redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
-    entrypoint: ["docker-entrypoint.sh"]
-    command: ["redis-server"]
-    networks:
-      - data_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks: [data_net]
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.77.0
+    environment:
+      REDIS_ADDR: redis://redis:6379
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks: [data_net]
+
+  prometheus:
+    image: prom/prometheus:v3.5.1
+    ports:
+      - "127.0.0.1:9090:9090"
+    extra_hosts:
+      - "backend:host-gateway"
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    depends_on: [redis-exporter]
+    networks: [data_net]
+
+  grafana:
+    image: grafana/grafana:12.4.2
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on: [prometheus]
+    networks: [data_net]
+
+networks:
+  data_net:
 
 volumes:
   redis_data:
   mongo_data:
+  prometheus_data:
+  grafana_data:

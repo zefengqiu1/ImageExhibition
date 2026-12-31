@@ -59,21 +59,18 @@ public class VideoHotRankService {
             eventProducer.sendViewEvent(videoId);
         }
 
-        recordRealtime(videoId, normalizedCategory, timestamp);
-        recordRealtime(videoId, "all", timestamp);
-
         LocalDate today = LocalDate.now();
         String dayKey = today.format(DAY_FORMATTER);
-        recordDaily(videoId, normalizedCategory, dayKey);
-        recordDaily(videoId, "all", dayKey);
-
         String weekKey = getIsoWeekKey(today);
-        recordWeekly(videoId, normalizedCategory, weekKey);
-        recordWeekly(videoId, "all", weekKey);
-
         String monthKey = YearMonth.from(today).format(MONTH_FORMATTER);
-        recordMonthly(videoId, normalizedCategory, monthKey);
-        recordMonthly(videoId, "all", monthKey);
+        List<String> categories = "all".equals(normalizedCategory)
+                ? List.of("all") : List.of(normalizedCategory, "all");
+        for (String rankCategory : categories) {
+            recordRealtime(videoId, rankCategory, timestamp);
+            recordDaily(videoId, rankCategory, dayKey);
+            recordWeekly(videoId, rankCategory, weekKey);
+            recordMonthly(videoId, rankCategory, monthKey);
+        }
 
         log.info("记录视频浏览: videoId={}, category={}, timestamp={}", videoId, normalizedCategory, timestamp);
     }

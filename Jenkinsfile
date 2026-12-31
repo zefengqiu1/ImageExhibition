@@ -9,6 +9,7 @@ pipeline {
         BACKEND_CONTAINER = 'backend'
         FRONTEND_CONTAINER = 'frontend'
         MONGO_CONTAINER = 'mongo'
+        REDIS_CONTAINER = 'image-exhibition-redis'
         PROMETHEUS_CONTAINER = 'prometheus'
         GRAFANA_CONTAINER = 'grafana'
 
@@ -89,7 +90,29 @@ pipeline {
                         mongo:latest
                     docker start "$MONGO_CONTAINER" >/dev/null 2>&1 || true
 
+                    if docker container inspect "$REDIS_CONTAINER" >/dev/null 2>&1; then
+                        docker start "$REDIS_CONTAINER"
+                    else
+                        docker run -d --name "$REDIS_CONTAINER" --network "$NETWORK_NAME" --network-alias redis \\
+                            --restart unless-stopped -v image_exhibition_redis_data:/data \\
+                            redis:alpine3.22 redis-server --appendonly yes
+                    fi
+                    for i in $(seq 1 30); do
+                        if docker exec "$REDIS_CONTAINER" redis-cli ping | grep -qx PONG; then
+                            break
+                        fi
+                        [ "$i" -lt 30 ] || exit 1
+                        sleep 1
+                    done
                 '''
+            }
+        }
+
+        stage('Deploy Monitoring') {
+            steps {
+                withCredentials([string(credentialsId: 'grafana-admin-password', variable: 'GF_SECURITY_ADMIN_PASSWORD')]) {
+                    sh 'sh deploy/monitoring.sh'
+                }
             }
         }
 
@@ -106,6 +129,7 @@ pipeline {
                         --name "$BACKEND_CONTAINER" \\
                         --network "$NETWORK_NAME" \\
                         -p 8081:8081 \\
+                        -e REDIS_HOST=redis \\
                         -e SPRING_PROFILES_ACTIVE=prod-lite \\
                         -e MONGO_URI="mongodb://$MONGO_CONTAINER:27017/imageurl" \\
                         "$BACKEND_IMAGE:$IMAGE_TAG"
@@ -116,33 +140,6 @@ pipeline {
                         -p 80:80 \\
                         -p 443:443 \\
                         "$FRONTEND_IMAGE:$IMAGE_TAG"
-                '''
-            }
-        }
-
-        stage('Deploy Monitoring') {
-            steps {
-                sh '''
-                    docker ps -a --format '{{.Names}}' | grep -qx "$PROMETHEUS_CONTAINER" || \\
-                    docker run -d \\
-                        --name "$PROMETHEUS_CONTAINER" \\
-                        --network "$NETWORK_NAME" \\
-                        --restart unless-stopped \\
-                        --volumes-from jenkins \\
-                        -p 9090:9090 \\
-                        prom/prometheus:latest \\
-                        --config.file="$PWD/deploy/prometheus/prometheus.yml"
-                    docker start "$PROMETHEUS_CONTAINER" >/dev/null 2>&1 || true
-
-                    docker ps -a --format '{{.Names}}' | grep -qx "$GRAFANA_CONTAINER" || \\
-                    docker run -d \\
-                        --name "$GRAFANA_CONTAINER" \\
-                        --network "$NETWORK_NAME" \\
-                        --restart unless-stopped \\
-                        -p 3000:3000 \\
-                        -v grafana_data:/var/lib/grafana \\
-                        grafana/grafana:latest
-                    docker start "$GRAFANA_CONTAINER" >/dev/null 2>&1 || true
                 '''
             }
         }
@@ -165,11 +162,8 @@ pipeline {
                         sleep 5
                     done
 
-                    docker run --rm --network "$NETWORK_NAME" curlimages/curl:8.10.1 \
-                        curl -fsS http://prometheus:9090/-/ready
-
-                    docker run --rm --network "$NETWORK_NAME" curlimages/curl:8.10.1 \
-                        curl -fsS http://grafana:3000/api/health
+                    docker run --rm -i --network "$NETWORK_NAME" --entrypoint sh \\
+                        curlimages/curl:8.10.1 < deploy/check-monitoring.sh
                 '''
             }
         }
@@ -179,8 +173,8 @@ pipeline {
         success {
             echo "部署成功: https://${SERVER_HOST}"
             echo "后端健康检查: http://${SERVER_HOST}:8081/actuator/health"
-            echo "Prometheus: http://${SERVER_HOST}:9090"
-            echo "Grafana: http://${SERVER_HOST}:3000"
+            echo "通过 SSH 转发服务器本机端口 9090 和 3000 后访问 Prometheus 和 Grafana"
+            echo "Grafana http://127.0.0.1:3000/d/image-exhibition"
         }
         failure {
             echo "部署失败，请查看 Jenkins 控制台日志。"
