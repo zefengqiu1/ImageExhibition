@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { axios } from '../api/axios';
 import styles from './HotRankPanel.module.css';
 
 interface ContentItem {
@@ -44,39 +45,37 @@ interface HotRankPanelProps {
 
 function HotRankPanel({ category }: HotRankPanelProps) {
   const [rankItems, setRankItems] = useState<ContentItem[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [activeTab, setActiveTab] = useState<TabKey>('realtime');
-  const latestRequestIdRef = useRef(0);
   const navigate = useNavigate();
 
   useEffect(() => {
     const controller = new AbortController();
-    const requestId = latestRequestIdRef.current + 1;
-    latestRequestIdRef.current = requestId;
+    const { signal } = controller;
 
     const fetchRanks = async () => {
       try {
-        setLoading(true);
+        setStatus('loading');
         setRankItems([]);
         const endpoint = RANK_API_BY_TAB[activeTab];
-        const response = await fetch(
-          `${endpoint}?top=10&category=${encodeURIComponent(category)}&t=${Date.now()}`,
-          { signal: controller.signal }
-        );
-        const data: RankResponse = await response.json();
-        if (requestId !== latestRequestIdRef.current) return;
+        const { data, headers } = await axios.get<RankResponse>(endpoint, {
+          params: { top: 10, category },
+          signal,
+        });
+        if (signal.aborted) return;
 
-        const items = Array.isArray(data.data) ? data.data : [];
-        setRankItems(items);
+        if (data?.success === false) {
+          throw new Error(data.message || '获取热榜失败');
+        }
+        if (!data?.success || !Array.isArray(data.data)) {
+          throw new Error(`热榜接口 ${endpoint} 响应格式异常 (${headers['content-type']})`);
+        }
+        setRankItems(data.data);
+        setStatus('ready');
       } catch (error) {
-        if ((error as Error).name !== 'AbortError' && requestId === latestRequestIdRef.current) {
-          console.error('Failed to fetch rank data:', error);
-          setRankItems([]);
-        }
-      } finally {
-        if (requestId === latestRequestIdRef.current) {
-          setLoading(false);
-        }
+        if (signal.aborted) return;
+        console.error('Failed to fetch rank data:', error);
+        setStatus('error');
       }
     };
 
@@ -103,7 +102,11 @@ function HotRankPanel({ category }: HotRankPanelProps) {
       )}
 
       <div className={styles.rankList}>
-        {loading && <div className={styles.realtimeHint}>加载中...</div>}
+        {status === 'loading' && <div className={styles.realtimeHint}>加载中...</div>}
+        {status === 'error' && <div role="alert" className={styles.realtimeHint}>热榜加载失败，请稍后重试</div>}
+        {status === 'ready' && rankItems.length === 0 && (
+          <div className={styles.realtimeHint}>暂无上榜视频</div>
+        )}
         {rankItems.map((item) => (
           <div
             key={item.videoId}

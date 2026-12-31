@@ -30,7 +30,7 @@ public class AnalyticsController {
     private ObjectMapper objectMapper;
 
     @Autowired(required = false)
-    private VideoHotRankService hotRankService;
+    private VideoHotRankService hotRankRedisService; // redis service 用来记录视频的排行
 
     // Kafka Topics
 //    private static final String PAGE_VIEW_TOPIC = "page-view-events";
@@ -39,6 +39,8 @@ public class AnalyticsController {
 
     /**
      * 接收批量埋点事件
+     * 到达页面发送埋点信息
+     * 信息包含userID, sessionId,
      */
     @PostMapping("/track")
     public ResponseEntity<Map<String, Object>> trackEvents(@RequestBody TrackRequest request) {
@@ -60,8 +62,8 @@ public class AnalyticsController {
                     Map<String, Object> fullEvent = new HashMap<>();
                     fullEvent.put("userInfo", request.getUserInfo());
                     fullEvent.put("event", event);
-                    if ("video_view".equals(event.getEventType()) && hotRankService != null) {
-                        hotRankService.recordView(event.getVideoId(), event.getCategory());
+                    if ("video_view".equals(event.getEventType()) && hotRankRedisService != null) {
+                        hotRankRedisService.recordView(event.getVideoId(), event.getCategory());
                     }
 
                     String eventJson = objectMapper.writeValueAsString(fullEvent);
@@ -130,6 +132,11 @@ public class AnalyticsController {
         private String os;
         private String screenResolution;
     }
+
+    /*
+    *
+    * 包含多种event的字段
+    * */
 
     @Data
     public static class EventData {

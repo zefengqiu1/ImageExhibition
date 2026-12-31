@@ -31,6 +31,9 @@ public class VideoHotRankService {
     @Autowired(required = false)
     private VideoViewEventProducer eventProducer;
 
+    //"video:rank:weekly:all:2026-W39"
+    //"video:rank:monthly:all:202609"
+    //"video:rank:weekly:movie:2026-W39"
     private static final String REALTIME_KEY = "video:rank:realtime:";
     private static final String DAILY_KEY = "video:rank:daily:";
     private static final String WEEKLY_KEY = "video:rank:weekly:";
@@ -186,6 +189,9 @@ public class VideoHotRankService {
         redisTemplate.expire(key, MONTHLY_HISTORY_TTL_DAYS, TimeUnit.DAYS);
         log.info("视频月榜写入: key={}, videoId={}, category={}, month={}", key, videoId, category, monthKey);
     }
+    private String buildCategoryKey(String prefix, String category, String suffix) {
+        return prefix + normalizeCategory(category) + ":" + suffix;
+    }
 
     private String normalizeCategory(String category) {
         if (category == null || category.isBlank()) {
@@ -199,9 +205,11 @@ public class VideoHotRankService {
         return Math.max(topN, 0);
     }
 
-    private String buildCategoryKey(String prefix, String category, String suffix) {
-        return prefix + normalizeCategory(category) + ":" + suffix;
-    }
+
+
+
+
+
 
     @Scheduled(cron = "0 0 * * * ?")
     public void cleanExpiredRealtimeKeys() {

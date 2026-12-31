@@ -38,6 +38,7 @@ public class HotRankController {
             @RequestParam(defaultValue = "10") int top,
             @RequestParam(defaultValue = "all") String category) {
         try {
+            log.error("获取视频实时热榜成功");
             List<RankItem> items = enrichRankData(hotRankService.getRealtimeTop(top, category));
 
             return ResponseEntity.ok(RankResponse.builder()

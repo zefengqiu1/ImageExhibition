@@ -25,7 +25,6 @@ public class ElasticsearchAdminController {
     @Autowired
     private BatchIndexService batchIndexService;
 
-    private HashMap<Integer,Integer> map;
     @Autowired
     private VideoSearchService videoSearchService;
 
