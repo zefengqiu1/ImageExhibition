@@ -6,7 +6,7 @@ services:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
     ports:
-      - "2181:2181"
+      - "127.0.0.1:2181:2181"
     networks:
       - data_net
 
@@ -33,10 +33,57 @@ services:
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,INTERNAL:PLAINTEXT
       KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_LOG_RETENTION_HOURS: 168
     ports:
-      - "9092:9092"
+      - "127.0.0.1:9092:9092"
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "kafka:9093", "--list"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
     networks:
       - data_net
+
+  clickhouse:
+    image: ${CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:25.12}
+    environment:
+      CLICKHOUSE_USER: analytics
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-rank-local}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    ports:
+      - "127.0.0.1:8123:8123"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user \"$$CLICKHOUSE_USER\" --password \"$$CLICKHOUSE_PASSWORD\" --query 'SELECT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [data_net]
+
+  worker:
+    build: .
+    environment:
+      SPRING_PROFILES_ACTIVE: worker
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9093
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: analytics
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-rank-local}
+      CLICKHOUSE_INITIALIZE: ${CLICKHOUSE_INITIALIZE:-true}
+      REDIS_HOST: redis
+      RANKING_ENABLED: ${RANKING_ENABLED:-true}
+      RANKING_COVERAGE_START: ${RANKING_COVERAGE_START:-}
+    ports:
+      - "127.0.0.1:8082:8082"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [data_net]
 
   redis:
     image: redis:alpine3.22
@@ -68,6 +115,7 @@ services:
       - "backend:host-gateway"
     volumes:
       - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/prometheus/video-alerts.yml:/etc/prometheus/video-alerts.yml:ro
       - prometheus_data:/prometheus
     depends_on: [redis-exporter]
     networks: [data_net]
@@ -90,6 +138,7 @@ networks:
   data_net:
 
 volumes:
+  clickhouse_data:
   redis_data:
   mongo_data:
   prometheus_data:

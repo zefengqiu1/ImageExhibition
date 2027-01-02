@@ -1,6 +1,14 @@
 pipeline {
     agent any
 
+    parameters {
+        string(name: 'KAFKA_BOOTSTRAP_SERVERS', defaultValue: 'kafka:9093', description: 'API 和 Worker 均可访问的现有 Kafka')
+        string(name: 'CLICKHOUSE_URL', defaultValue: 'http://clickhouse:8123', description: 'Worker 使用的 ClickHouse HTTP 地址')
+        string(name: 'CLICKHOUSE_USER', defaultValue: 'analytics', description: 'ClickHouse 用户')
+        booleanParam(name: 'CLICKHOUSE_INITIALIZE', defaultValue: true, description: '首次创建方案 A 表，已有表可关闭')
+        string(name: 'RANKING_COVERAGE_START', defaultValue: '', description: '完整采集起点，UTC ISO 8601，留空按首次运行记录确定')
+    }
+
     environment {
         SERVER_HOST = '192.210.161.144'
         DOCKERHUB_NAMESPACE = 'zefengqiu'
@@ -33,7 +41,7 @@ pipeline {
 
         stage('Build Backend') {
             steps {
-                sh './mvnw clean package -DskipTests'
+                sh './mvnw clean package'
             }
         }
 
@@ -44,7 +52,7 @@ pipeline {
                         --volumes-from jenkins \
                         -w "$PWD/video_exhibition" \
                         node:20-alpine \
-                        sh -c "if [ -f package-lock.json ]; then npm ci; else npm install; fi && npm run build"
+                        sh -c "if [ -f package-lock.json ]; then npm ci; else npm install; fi && CI=true npm test -- --watchAll=false --runInBand && npm run build"
                 '''
             }
         }
@@ -108,6 +116,14 @@ pipeline {
             }
         }
 
+        stage('Deploy Video Analytics Worker') {
+            steps {
+                withCredentials([string(credentialsId: 'clickhouse-password', variable: 'CLICKHOUSE_PASSWORD')]) {
+                    sh 'sh deploy/worker.sh'
+                }
+            }
+        }
+
         stage('Deploy Monitoring') {
             steps {
                 withCredentials([string(credentialsId: 'grafana-admin-password', variable: 'GF_SECURITY_ADMIN_PASSWORD')]) {
@@ -130,6 +146,7 @@ pipeline {
                         --network "$NETWORK_NAME" \\
                         -p 8081:8081 \\
                         -e REDIS_HOST=redis \\
+                        -e KAFKA_BOOTSTRAP_SERVERS \\
                         -e SPRING_PROFILES_ACTIVE=prod-lite \\
                         -e MONGO_URI="mongodb://$MONGO_CONTAINER:27017/imageurl" \\
                         "$BACKEND_IMAGE:$IMAGE_TAG"
@@ -149,7 +166,7 @@ pipeline {
                 sh '''
                     for i in $(seq 1 24); do
                         if docker run --rm --network "$NETWORK_NAME" curlimages/curl:8.10.1 \
-                            curl -fsS http://backend:8081/actuator/health; then
+                            curl -fsS http://backend:8081/actuator/health/readiness; then
                             break
                         fi
 

@@ -2,7 +2,7 @@
 
 Video Exhibition 是一个视频展示、搜索、热榜和用户行为埋点服务。后端基于 Spring Boot，对外提供视频列表、详情、搜索、管理、热榜和埋点 API；前端通过 Jenkins 构建后以 Nginx 容器部署。
 
-Jenkins 使用 `prod-lite` 启动后端，依赖 MongoDB 和 Redis。Kafka 和 Elasticsearch 默认关闭。Prometheus 每 15 秒采集 Spring Boot、Redis Exporter 和自身的指标，Grafana 自动加载数据源和服务概览看板。
+API 与 `video-analytics-worker` 使用同一个 Spring Boot 镜像，分别启用 `prod-lite` 和 `worker`。MongoDB 管理视频，Kafka 传递浏览事件，ClickHouse 计算排名，Redis 提供快照。Prometheus 每 15 秒采集 API、Worker、Redis Exporter 和自身的指标。
 
 ## 项目要点
 
@@ -10,43 +10,23 @@ Jenkins 使用 `prod-lite` 启动后端，依赖 MongoDB 和 Redis。Kafka 和 E
 - 视频详情接口：按视频 ID 获取公开视频详情。
 - 视频搜索：优先使用 Elasticsearch；未启用搜索服务时回退到 MongoDB 查询。
 - 视频管理：支持后台分页查询、创建、更新、删除、审核和发布状态管理。
-- 视频热榜：基于浏览埋点更新 Redis ZSet，提供实时榜、日榜、周榜、月榜和历史榜。
-- 用户行为埋点：接收前端批量事件，将视频浏览事件写入热榜，并按事件类型转发到 Kafka。
+- 视频热榜由 Worker 按事件时间计算，提供近 5 分钟、今日、本周、本月和历史周月榜。
+- 埋点接口逐条确认 Kafka 发送结果，浏览和搜索各用独立主题。
 - 可观测性：集成 Spring Boot Actuator、Micrometer 和 Prometheus 指标暴露。
-- 容器化部署：通过 Jenkins 构建后端、前端镜像，并部署后端、前端、MongoDB、Redis、Redis Exporter、Prometheus 和 Grafana。
+- Jenkins 部署 API、Worker、前端、MongoDB、Redis 和监控，连接指定的 Kafka 与 ClickHouse。
 
 ## 系统架构
 
 ```text
-                        ┌────────────────────┐
-                        │      Frontend      │
-                        └─────────┬──────────┘
-                                  │ HTTP API
-                                  ▼
-                        ┌────────────────────┐
-                        │  Spring Boot API   │
-                        │    port 8081       │
-                        └───┬─────┬─────┬────┘
-                            │     │     │ analytics events
-              video data    │     │     ▼
-                            │     │  ┌──────────────┐
-                            │     │  │    Kafka     │
-                            │     │  │ event stream │
-                            │     │  └──────────────┘
-                            │     │
-                            │     │ rank/search cache
-                            │     ▼
-                            │  ┌──────────────┐
-                            │  │    Redis     │
-                            │  │ ZSet / cache │
-                            │  └──────────────┘
-                            │
-          source of truth   │     full-text index
-                            ▼     ▼
-                     ┌──────────┐ ┌─────────────────┐
-                     │ MongoDB  │ │ Elasticsearch   │
-                     │videoData │ │ video/search log│
-                     └──────────┘ └─────────────────┘
+React → API (8081) → MongoDB / Elasticsearch
+          │
+          ├─ 浏览写入 → Kafka (video-view-events)
+          │                  ↓
+          │           Worker (8082)
+          │           Collector → ClickHouse ODS
+          │           Rank Job  ← ClickHouse ODS / ADS
+          │                  ↓
+          └─ 热榜读取 → Redis (rank:a:*) → MongoDB 批量核验可见性
 ```
 
 ### 核心链路
@@ -74,9 +54,10 @@ Frontend search
 ```text
 Frontend track event
   -> POST /api/analytics/track
-  -> VideoHotRankService.recordView()
-  -> Redis ZSet 写入实时榜、日榜、周榜、月榜
-  -> Kafka video-view-events
+  -> AnalyticsController 核验视频和分类
+  -> VideoViewEventProducer 发送到 video-view-events 并等待确认
+  -> video-collector-group 批量写入 ClickHouse
+  -> RankJobs 定时算榜并切换 Redis 快照
 ```
 
 后台管理链路：
@@ -106,14 +87,15 @@ Admin console
 - MongoDB：存储视频标题、封面、分类、地区、语言、年份、清晰度、状态、审核状态、发布状态等数据。
 - Redis：存储视频实时、日、周、月热榜。
 - Elasticsearch 8.14 Java Client：提供视频全文检索和搜索日志能力。
-- Kafka：承接前端行为埋点事件流。
+- Kafka 传递浏览和搜索事件。
+- ClickHouse 通过 HTTP 批量写入浏览明细，保存任务记录和封榜快照。
 - Zookeeper：当前 Compose 中 Kafka 依赖的协调服务。
 
 ### 工程与部署
 
 - Maven：项目构建与依赖管理。
 - Docker：后端与前端服务镜像构建。
-- Docker Compose：本地编排 MongoDB、Redis、Redis Exporter、Prometheus、Grafana、Kafka 和 Zookeeper。
+- Docker Compose：本地编排 MongoDB、Redis、Redis Exporter、Prometheus、Grafana、Kafka、Zookeeper、ClickHouse 和 Worker。
 - Micrometer + Prometheus：应用指标采集。
 - JUnit 5 + Mockito：单元测试相关依赖。
 - Apache HttpClient 5：HTTP 客户端能力。
@@ -125,15 +107,19 @@ Admin console
 ├── Dockerfile
 ├── Jenkinsfile
 ├── docker-compose.yml
+├── dw_schema.sql           # Worker 可重复执行的三张视频表 DDL
 ├── pom.xml
 ├── deploy
 │   ├── grafana             # 数据源和看板
+│   ├── worker.sh           # Jenkins 部署独立采集和排行进程
 │   ├── monitoring.sh       # Jenkins 部署监控
 │   ├── check-monitoring.sh # 验证抓取结果
 │   └── prometheus
-│       └── prometheus.yml
+│       ├── prometheus.yml
+│       └── video-alerts.yml
 ├── src
 │   ├── main
+│   │   ├── java/com/worker1/ranking   # shared 协议、Redis 快照和 worker 实现
 │   │   ├── java/com/worker1/worker1
 │   │   │   ├── config        # Elasticsearch、RestTemplate 等配置
 │   │   │   ├── controller    # 视频、热榜、埋点、管理 API
@@ -142,7 +128,9 @@ Admin console
 │   │   │   └── store         # MongoDB Repository 与文档模型
 │   │   └── resources
 │   │       ├── application.properties
-│   │       └── application-prod-lite.properties
+│   │       ├── application-prod-lite.properties
+│   │       ├── application-worker.properties
+│   │       └── ranking       # Redis 发布脚本
 │   └── test
 │       └── java/com/worker1/worker1
 └── video_exhibition       # 前端项目
@@ -174,30 +162,21 @@ Admin console
 
 ## 热榜设计
 
-热榜基于 Redis ZSet 实现，浏览一次视频就对对应视频 ID 执行一次加分。
+本次实现范围见[方案 A](README-PLAN-A.md)。详情请求成功记一次 PV。前端每次访问生成一个 UUID，重试保留 ID 和发生时间。API 校验公开视频并使用库中分类。Worker 对相同 ID 的视频、事件时间和分类做一致性检查，冲突项送 `video-event-dlq`。旧版 `VIEW`、`BATCH_VIEW` 和嵌套消息只记录指标。存储故障会重试整个批次，落库和死信发送都确认后才提交位点。
 
-Redis key：
+| 榜型 | 上海时区统计范围 | 刷新间隔 | 标记延迟 / 暂停展示 |
+|---|---|---|---|
+| realtime | 截止时间前 300 秒 | 10 秒 | 30 秒 / 60 秒 |
+| daily | 当天零点起 | 1 分钟 | 3 分钟 / 6 分钟 |
+| weekly | ISO 周一零点起 | 5 分钟 | 15 分钟 / 30 分钟 |
+| monthly | 当月 1 日零点起 | 10 分钟 | 30 分钟 / 60 分钟 |
 
-- 实时榜：`video:rank:realtime:{category}:{minuteTimestamp}`，查询时合并最近 5 个分钟桶。
-- 日榜：`video:rank:daily:{category}:{yyyyMMdd}`。
-- 周榜：`video:rank:weekly:{category}:{YYYY-Www}`，使用 ISO 周。
-- 月榜：`video:rank:monthly:{category}:{yyyyMM}`。
-
-每次浏览会同时更新具体分类和 `all` 维度。例如 `category=movie` 时会写：
-
-```text
-video:rank:weekly:movie:2026-W40
-video:rank:weekly:all:2026-W40
-video:rank:monthly:movie:202609
-video:rank:monthly:all:202609
-```
-
-TTL 策略：
-
-- 实时榜分钟桶保留 10 分钟。
-- 日榜保留 7 天。
-- 周榜保留 180 天。
-- 月榜保留 540 天。
+- 统计采用左闭右开区间，预留 5 秒再取对齐的截止点。日周月任务错峰执行。先固定各 Kafka 分区的末端位点，采集进度追上后再查明细。没有浏览的健康周期也会发布空榜。
+- `dw_ods.ods_video_view_event` 保留每次投递的来源。一次查询用 `uniqExact(event_id)` 合并重复浏览，生成总榜、电影、剧集和综艺榜，各保留 1000 个候选。同分按视频 ID 降序。未识别分类只进总榜。
+- `rank:a:{rt}:head`、`rank:a:{day-20270101}:head`、`rank:a:{week-2026-W53}:head`、`rank:a:{month-202701}:head` 指向对应周期的版本。先写本版四个 ZSet 的绝对分值，Lua 校验租约、版本和条数后切换。旧版保留 120 秒。
+- 接口批量核验审核通过且已发布的视频，隐藏内容按原顺序补位。响应时间为 Unix 毫秒。`stale` 标识延迟，`partial` 与 `coverageStart` 标明首次采集不满一个周期的情况。有效空榜返回 200 和空数组，生成中或不可用返回 503 和 `Retry-After`。
+- `dw_ads.rank_run` 记录任务结果。已结束周期在 `dw_ads.ads_video_rank` 归档，封榜及结束后约 10 分钟、1 小时、24 小时检查修订。历史请求未命中时合并到 `rank:a:history:pending`，Worker 优先恢复最近成功版本。超出自动检查范围的补录可执行 `docker compose exec redis redis-cli ZADD rank:a:history:pending NX 0 repair:MONTHLY:202612`，按需替换为 `WEEKLY:2026-W53` 或 `DAILY:20261231`。只支持已结束周期。
+- 本期使用一个 Worker、一个消费者线程和独立调度线程池。跨批 ID 冲突校验依赖单写入者，部署时保持单副本，避免两个消费者并行首次写入同一 ID。`RANKING_ENABLED=false` 可暂停算榜并继续采集。
 
 ## 主要 API
 
@@ -242,7 +221,7 @@ TTL 策略：
 
 常用参数：
 
-- `top`：返回数量，默认 `10`。
+- `top` 取 1 到 100，默认 `10`。
 - `category`：分类过滤，默认 `all`，支持 `movie`、`drama`、`variety`、`all`。
 
 ### 视频管理
@@ -265,8 +244,24 @@ TTL 策略：
 
 支持的事件类型：
 
-- `video_view`：视频浏览事件，更新 Redis 热榜，并发送到 Kafka topic `video-view-events`。
-- `search`：搜索事件，发送到 Kafka topic `search-events`。
+- `video_view` 必须提供 UUID 格式 `eventId`、`videoId` 和 Unix 毫秒 `timestamp`。时间允许过去 24 小时至未来 30 秒，单批 1 至 100 条。Kafka 消息采用顶层 `eventVersion=1`，Key 为视频 ID，浏览消息省略用户信息。
+- `search` 继续向 `search-events` 发送 `userInfo/event`，保留会话 Key。
+- `results` 按下标返回 `accepted`、`retryable` 或 `rejected`。HTTP 200 可能包含部分失败。只重试未确认项，保持原 ID 和时间。页面内最多重试 5 次，离开页面时队列采用尽力发送。
+
+```json
+{
+  "events": [
+    {
+      "eventType": "video_view",
+      "eventId": "6be331b4-276e-466a-9884-170cc47e281b",
+      "videoId": "v1",
+      "timestamp": 1798732880000
+    }
+  ]
+}
+```
+
+联调时替换为当前时间、每次逻辑访问独有的 UUID 和已经发布的视频 ID。
 
 ### MongoDB 索引管理
 
@@ -276,7 +271,7 @@ TTL 策略：
 
 ## 本地运行
 
-### 本地启动轻量环境
+### 本地启动方案 A
 
 使用 JDK 17、Maven Wrapper、Docker 和 Docker Compose v2。在仓库根目录执行以下命令。首次启动前将 `GRAFANA_ADMIN_PASSWORD` 写入本地 `.env`，此文件不提交到 Git。如果本机 3000 端口已占用，可在该文件另起一行设置 `GRAFANA_PORT=3001`。
 
@@ -284,7 +279,11 @@ TTL 策略：
 if [ ! -e .env ]; then
   (umask 077 && echo "GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 20)" > .env)
 fi
-docker compose up -d mongo redis redis-exporter prometheus grafana
+if ! grep -q '^CLICKHOUSE_PASSWORD=' .env; then
+  echo "CLICKHOUSE_PASSWORD=$(openssl rand -hex 20)" >> .env
+fi
+./mvnw clean package
+docker compose up -d --build mongo redis kafka clickhouse worker redis-exporter prometheus grafana
 ```
 
 首次使用空 MongoDB 卷时，等 MongoDB 就绪后初始化单节点副本集。已有副本集跳过这一步。
@@ -297,16 +296,30 @@ docker compose exec mongo mongosh --eval 'rs.initiate({_id:"rs0",members:[{_id:0
 
 ```bash
 REDIS_HOST=127.0.0.1 MONGO_URI='mongodb://127.0.0.1:27017/imageurl?directConnection=true' \
-  SPRING_PROFILES_ACTIVE=prod-lite ./mvnw spring-boot:run
+  KAFKA_BOOTSTRAP_SERVERS=127.0.0.1:9092 SPRING_PROFILES_ACTIVE=prod-lite \
+  java -jar target/imageExhibition-0.0.1-SNAPSHOT.jar
 ```
 
+- Worker 就绪检查 <http://localhost:8082/actuator/health/readiness>。首次启动时会执行打包在 JAR 里的 `dw_schema.sql`。已有表需核对列和索引，禁用自动建表可设置 `CLICKHOUSE_INITIALIZE=false`。脚本中没有删除旧表或旧数据的操作。
 - 后端健康检查 <http://localhost:8081/actuator/health>，热榜 <http://localhost:8081/api/videos/rank/all>。
 - Prometheus 目标列表 <http://localhost:9090/targets>。Compose 通过 `host-gateway` 将 `backend` 指向宿主机。后端未启动时该目标显示 DOWN。
 - Grafana 服务概览 <http://localhost:3000/d/image-exhibition>。如果设置了 `GRAFANA_PORT`，按实际端口访问。初始用户名为 `admin`，初始密码取自 `.env`。已有数据卷沿用原密码。
 - [Spring Boot 3.x Statistics](http://localhost:3000/d/image-exhibition-spring-boot) 基于 [Grafana 20727 第 1 版](https://grafana.com/grafana/dashboards/20727-spring-boot-3-x-statistics/)，自动加载到 `Image Exhibition` 目录。项目版使用 MongoDB 连接池指标，保留手动导入版的独立 UID。Prometheus 为后端添加 `application=worker1` 和 `namespace=image-exhibition` 标签。修改应用名时请同步更新 `deploy/prometheus/prometheus.yml`。
-- Redis 和 MongoDB 使用项目独立数据卷。用 `docker compose down` 停止服务并保留数据。修改挂载的配置后执行 `docker compose restart prometheus grafana`。
+- Redis、ClickHouse 和 MongoDB 使用项目独立数据卷。Kafka 与 ZooKeeper 需保留原有数据挂载。短暂停机使用 `docker compose stop`，重启使用 `docker compose start`。修改监控配置后重启 Prometheus 和 Grafana。
 
-需要完整功能时，另行启动 Elasticsearch（默认 `http://localhost:9200`），执行 `docker compose up -d kafka`，再用默认配置运行 `./mvnw spring-boot:run`。
+如需全文搜索，可另行启动 Elasticsearch，然后使用默认配置运行 `./mvnw spring-boot:run`。只在宿主机调试 Worker 时，先停止 Compose 的 Worker，设置 `CLICKHOUSE_USER=analytics`、对应的 `CLICKHOUSE_PASSWORD` 和 `SPRING_PROFILES_ACTIVE=worker`，再运行同一 JAR。
+
+### 自动化验证
+
+常规测试用 `./mvnw test` 和 `cd video_exhibition && CI=true npm test -- --watchAll=false --runInBand`。前端需先安装锁文件中的依赖。
+
+本地 Compose 的 Redis 和 ClickHouse 就绪后，可单独运行以下集成测试。它用内联数据执行方案 A 第 12 节的九行样例，并在随机命名的临时 Redis 键上验证发布保护和回收。测试结束后只清理自己创建的键。
+
+```bash
+TEST_REDIS_PORT=6379 TEST_CLICKHOUSE_PORT=8123 CLICKHOUSE_USER=analytics \
+  CLICKHOUSE_PASSWORD="$(sed -n 's/^CLICKHOUSE_PASSWORD=//p' .env)" \
+  ./mvnw -Dtest=RankPipelineIT test
+```
 
 ### 打包
 
@@ -314,7 +327,7 @@ REDIS_HOST=127.0.0.1 MONGO_URI='mongodb://127.0.0.1:27017/imageurl?directConnect
 ./mvnw clean package
 ```
 
-生成的 jar 默认位于 `target` 目录，实际文件名以 Maven 构建输出为准。
+生成的 JAR 默认位于 `target` 目录。宿主机调试时先停掉使用该文件的进程，或从独立副本启动，避免重新打包时覆盖正在使用的文件。
 
 ### 构建 Docker 镜像
 
@@ -331,7 +344,8 @@ docker build -t video-exhibition-backend .
 - 后端端口：`server.port=8081`
 - Redis：`localhost:6379`
 - Elasticsearch：`localhost:9200`
-- Kafka：`localhost:9092`
+- API 和 Worker 共用 `KAFKA_BOOTSTRAP_SERVERS`，宿主机默认 `localhost:9092`，Compose 内部使用 `kafka:9093`。
+- Worker 在 8082 提供 Actuator。`CLICKHOUSE_URL` 默认 `http://localhost:8123`。Compose 使用 `analytics` 账号和 `.env` 中的密码。
 - Actuator 暴露：`management.endpoints.web.exposure.include=health,info,prometheus`
 - Prometheus 指标：`/actuator/prometheus`
 
@@ -346,11 +360,15 @@ Jenkins 流水线使用 `SPRING_PROFILES_ACTIVE=prod-lite` 启动后端容器，
 - Actuator 只暴露 `health`、`info`、`prometheus`。
 - Elasticsearch 健康检查关闭。
 - Redis 默认地址为 `redis:6379`，支持 `REDIS_HOST`、`SPRING_DATA_REDIS_PORT`、`REDIS_PASSWORD`。Jenkins 使用内部网络和 AOF 数据卷，不发布 Redis 和 Exporter 端口。
-- Kafka 和 Elasticsearch 功能关闭。视频浏览事件直接更新 Redis 热榜。
+- Elasticsearch 关闭。Kafka 连接由 Jenkins 参数 `KAFKA_BOOTSTRAP_SERVERS` 提供。`/actuator/health/readiness` 只检查业务就绪状态和 MongoDB，完整健康检查保留 Redis 状态。
+
+**首次发布** 先确认 API 和 Worker 在 `image-exhibition-net` 能访问同一个 Kafka，Worker 能访问指定的 ClickHouse。Jenkins 不会另建 Kafka 集群或迁移既有主题。核对 `video-view-events` 的保留期和其他订阅方，准备 `video-event-dlq` 及 `search-events`。Worker 会尝试按 Broker 默认值创建前两个缺失的主题。新增 Secret text 凭据 `clickhouse-password`，填写 `CLICKHOUSE_URL`、`CLICKHOUSE_USER` 和 `CLICKHOUSE_INITIALIZE` 构建参数。DDL 已由运维执行时关闭初始化即可。
+
+Jenkins 先部署采集进程，再替换 API 和前端。切换旧部署时显式设置 `RANKING_COVERAGE_START` 为所有生产实例完成协议切换的 UTC 时间，例如 `2026-12-31T16:00:00Z`。新环境留空会使用首次 Worker 启动时刻，重启从成功运行记录恢复。第一版需等到下一次截止点，月榜最长约 10 分钟。生产切换前对比固定窗口的新旧结果。此版本只写 `rank:a:`，不更新旧榜。分榜灰度或回切需保留仍在独立更新的旧服务，并在上游按路径分流。不要合并两份已截断的 Top K。
 
 首次部署前在 Jenkins 中新增类型为 Secret text、ID 为 `grafana-admin-password` 的凭据。该值只用于新 Grafana 数据库的管理员初始化。首次从旧版迁移前请备份 Grafana 和 Prometheus 数据卷并核对镜像版本，避免降级。流水线会重建监控容器，复用原来的 `grafana_data` 卷和已有的 Prometheus 数据卷，并复制本次构建的配置。
 
-`deployment.yaml` 是独立的 Kubernetes 部署方式，包含后端依赖的 Redis 和 MongoDB，监控服务由 Compose 或 Jenkins 编排。
+Kubernetes 使用 `deployment.yaml`。在 `image-exhibition` 命名空间准备 `video-analytics` Secret，包含 `KAFKA_BOOTSTRAP_SERVERS`、`CLICKHOUSE_URL`、`CLICKHOUSE_USER` 和 `CLICKHOUSE_PASSWORD`，可选 `CLICKHOUSE_INITIALIZE` 和 `RANKING_COVERAGE_START`。API 只读 Kafka 地址。Worker 采用单副本 Recreate 策略。
 
 ## Jenkins 部署后验证
 
@@ -363,12 +381,14 @@ Jenkins 流水线使用 `SPRING_PROFILES_ACTIVE=prod-lite` 启动后端容器，
 ```bash
 docker ps
 docker logs --tail=200 backend
+docker logs --tail=100 video-analytics-worker
 docker logs --tail=100 frontend
 ```
 
 确认以下容器处于运行状态：
 
 - `backend`
+- `video-analytics-worker`
 - `frontend`
 - `mongo`
 - `image-exhibition-redis`
@@ -431,22 +451,12 @@ docker logs --tail=300 backend
 ssh -N -L 19090:127.0.0.1:9090 -L 13000:127.0.0.1:3000 user@192.210.161.144
 ```
 
-打开 [Prometheus](http://127.0.0.1:19090/targets) 和 [Grafana 服务概览](http://127.0.0.1:13000/d/image-exhibition)。Prometheus 中 `up{job="backend"}`、`up{job="redis"}` 和 `redis_up{job="redis"}` 均应为 1。如果采集器在线但 `redis_up` 为 0，检查 Exporter 到 Redis 的连接。HTTP 图表过滤了 Actuator 流量，可以访问热榜接口产生样本，等待至少两次采集后查看。
+打开 [Prometheus](http://127.0.0.1:19090/targets) 和 [Grafana 服务概览](http://127.0.0.1:13000/d/image-exhibition)。Prometheus 中 `up{job="backend"}`、`up{job="video-analytics-worker"}`、`up{job="redis"}` 和 `redis_up{job="redis"}` 均应为 1。如果采集器在线但 `redis_up` 为 0，检查 Exporter 到 Redis 的连接。HTTP 图表过滤了 Actuator 流量，可以访问热榜接口产生样本，等待至少两次采集后查看。
 
-## 已移除的复杂链路
-
-当前轻量部署不包含以下链路：
-
-- `/api/reports/**` 报表接口。
-- `/api/etl/**` ETL 触发接口。
-- `ETLBatchService` 批处理任务。
-- ClickHouse JDBC 配置和依赖。
-- Flink 依赖和 Compose 服务。
-- Compose 中的 ClickHouse、Flink JobManager、Flink TaskManager。
-
-周榜和月榜现在由 `VideoHotRankService.recordView()` 在埋点进入时直接更新 Redis，不再依赖 ETL 汇总。
+排行榜指标可在 Prometheus 查询 `video_collector_lag`、`video_collector_records_total`、`time() - video_rank_asof_seconds`、`video_rank_run_seconds_count` 和 `video_clickhouse_read_bytes_total`。告警规则在 `deploy/prometheus/video-alerts.yml`，通过 Prometheus 的 Alerts 页面查看。外部通知需另接 Alertmanager。
 
 ## 注意事项
 
 - 本地 MongoDB 默认 URI 带有 `replicaSet=rs0`，如果本地 MongoDB 未配置副本集，需要修改连接串或初始化副本集。
-- 仅 `video_view` 事件会写入视频热榜。Kafka 关闭时不会转发事件。
+- Kafka 暂时不可用时，API 会返回 `retryable`。ClickHouse 不可用时保留消费进度并重试。Redis 丢失可从 ClickHouse 重建，避免手工重置消费组。
+- 第一版直接查询 ODS，未引入 DWS、Flink 或历史图片 ETL。生产部署前需确定明细保留期、磁盘容量、目标流量和故障恢复要求。

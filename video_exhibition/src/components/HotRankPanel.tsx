@@ -20,6 +20,11 @@ interface RankResponse {
   data?: ContentItem[];
   total?: number;
   message?: string;
+  pending?: boolean;
+  asOf?: number;
+  stale?: boolean;
+  coverageStart?: number;
+  partial?: boolean;
 }
 
 type TabKey = 'realtime' | 'daily' | 'weekly' | 'monthly';
@@ -45,43 +50,68 @@ interface HotRankPanelProps {
 
 function HotRankPanel({ category }: HotRankPanelProps) {
   const [rankItems, setRankItems] = useState<ContentItem[]>([]);
-  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [status, setStatus] = useState<'loading' | 'ready' | 'pending' | 'error'>('loading');
+  const [snapshot, setSnapshot] = useState<RankResponse>();
   const [activeTab, setActiveTab] = useState<TabKey>('realtime');
   const navigate = useNavigate();
 
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
+    let timer: number | undefined;
+    let fetching = false;
+    setStatus('loading');
+    setRankItems([]);
+    setSnapshot(undefined);
 
     const fetchRanks = async () => {
+      if (signal.aborted || document.hidden || fetching) return;
+      fetching = true;
+      let refresh = activeTab === 'realtime';
       try {
-        setStatus('loading');
-        setRankItems([]);
         const endpoint = RANK_API_BY_TAB[activeTab];
-        const { data, headers } = await axios.get<RankResponse>(endpoint, {
+        const { data } = await axios.get<RankResponse>(endpoint, {
           params: { top: 10, category },
+          timeout: 6000,
+          validateStatus: code => code === 200 || code === 503,
           signal,
         });
         if (signal.aborted) return;
 
-        if (data?.success === false) {
-          throw new Error(data.message || '获取热榜失败');
-        }
         if (!data?.success || !Array.isArray(data.data)) {
-          throw new Error(`热榜接口 ${endpoint} 响应格式异常 (${headers['content-type']})`);
+          setRankItems([]);
+          setSnapshot(undefined);
+          setStatus(data?.pending ? 'pending' : 'error');
+          refresh = true;
+          return;
         }
         setRankItems(data.data);
+        setSnapshot(data);
         setStatus('ready');
-      } catch (error) {
+      } catch {
         if (signal.aborted) return;
-        console.error('Failed to fetch rank data:', error);
+        setRankItems([]);
+        setSnapshot(undefined);
         setStatus('error');
+        refresh = true;
+      } finally {
+        fetching = false;
+        if (refresh && !document.hidden && !signal.aborted) timer = window.setTimeout(fetchRanks, 10000);
       }
     };
 
+    const onVisibilityChange = () => {
+      window.clearTimeout(timer);
+      if (!document.hidden) fetchRanks();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
     fetchRanks();
 
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [activeTab, category]);
 
   return (
@@ -97,13 +127,20 @@ function HotRankPanel({ category }: HotRankPanelProps) {
           </button>
         ))}
       </div>
-      {activeTab === 'realtime' && (
-        <p className={styles.realtimeHint}>统计口径：过去 5 分钟浏览次数</p>
+      {snapshot?.asOf && (
+        <p className={styles.realtimeHint}>
+          {activeTab === 'realtime' && '最近 5 分钟 · '}
+          统计至 {new Date(snapshot.asOf).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}
+          {snapshot.stale && ' · 更新延迟'}
+          {snapshot.partial && snapshot.coverageStart &&
+            ` · 从 ${new Date(snapshot.coverageStart).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })} 起统计`}
+        </p>
       )}
 
       <div className={styles.rankList}>
         {status === 'loading' && <div className={styles.realtimeHint}>加载中...</div>}
-        {status === 'error' && <div role="alert" className={styles.realtimeHint}>热榜加载失败，请稍后重试</div>}
+        {status === 'pending' && <div role="status" className={styles.realtimeHint}>榜单生成中，请稍候</div>}
+        {status === 'error' && <div role="alert" className={styles.realtimeHint}>热榜暂不可用，稍后自动重试</div>}
         {status === 'ready' && rankItems.length === 0 && (
           <div className={styles.realtimeHint}>暂无上榜视频</div>
         )}

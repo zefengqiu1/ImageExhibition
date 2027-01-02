@@ -1,78 +1,42 @@
 package com.worker1.worker1.service;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import lombok.Data;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import com.worker1.ranking.shared.ViewEvent;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
 
-@Slf4j
+import java.util.concurrent.CompletableFuture;
+
 @Service
-@ConditionalOnProperty(name = "feature.kafka.enabled", havingValue = "true", matchIfMissing = true)
 public class VideoViewEventProducer {
+    private final KafkaTemplate<String, String> kafka;
+    private final ObjectMapper mapper;
 
-    private static final String TOPIC = "video-view-events";
-
-    @Autowired(required = false)
-    private KafkaTemplate<String, String> kafkaTemplate;
-
-    @Autowired
-    private ObjectMapper objectMapper;
-
-    public void sendViewEvent(String videoId) {
-        if (kafkaTemplate == null) {
-            log.warn("Kafka 未配置，跳过视频事件发送");
-            return;
-        }
-
-        try {
-            ViewEvent event = new ViewEvent();
-            event.setVideoId(videoId);
-            event.setTimestamp(System.currentTimeMillis());
-            event.setEventType("VIEW");
-
-            String json = objectMapper.writeValueAsString(event);
-
-            kafkaTemplate.send(TOPIC, videoId, json)
-                    .whenComplete((result, ex) -> {
-                        if (ex == null) {
-                            log.info("视频事件发送成功: videoId={}, offset={}",
-                                    videoId, result.getRecordMetadata().offset());
-                        } else {
-                            log.error("视频事件发送失败: videoId={}", videoId, ex);
-                        }
-                    });
-        } catch (Exception e) {
-            log.error("序列化视频事件失败: videoId={}", videoId, e);
-        }
+    public VideoViewEventProducer(ObjectProvider<KafkaTemplate<String, String>> kafka, ObjectMapper mapper,
+                                  @Value("${feature.kafka.enabled:true}") boolean enabled) {
+        this.kafka = enabled ? kafka.getIfAvailable() : null;
+        this.mapper = mapper;
     }
 
-    public void sendBatchEvents(String videoId, int count) {
-        if (kafkaTemplate == null) {
-            return;
-        }
-
-        try {
-            ViewEvent event = new ViewEvent();
-            event.setVideoId(videoId);
-            event.setTimestamp(System.currentTimeMillis());
-            event.setEventType("BATCH_VIEW");
-            event.setCount(count);
-
-            String json = objectMapper.writeValueAsString(event);
-            kafkaTemplate.send(TOPIC, videoId, json);
-        } catch (Exception e) {
-            log.error("批量发送视频事件失败: videoId={}, count={}", videoId, count, e);
-        }
+    public CompletableFuture<?> send(ViewEvent event) {
+        // videoId 用作 Kafka 分区键，便于同一视频的消息进入同一分区。真正用于统计去重的 eventId 在消息体中。
+        // 生产者的幂等配置处理发送器内部重试。若客户端超时后再次调用上报接口，这里仍会发起一次新的发送。
+        return send(ViewEvent.TOPIC, event.videoId(), event);
     }
 
-    @Data
-    public static class ViewEvent {
-        private String videoId;
-        private Long timestamp;
-        private String eventType;
-        private Integer count = 1;
+    public CompletableFuture<?> sendSearch(String sessionId, Object payload) {
+        return send("search-events", sessionId, payload);
+    }
+
+    private CompletableFuture<?> send(String topic, String key, Object payload) {
+        if (kafka == null) return CompletableFuture.failedFuture(new IllegalStateException("Kafka unavailable"));
+        try {
+            return kafka.send(topic, key, mapper.writeValueAsString(payload));
+        } catch (JsonProcessingException | RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
     }
 }

@@ -16,6 +16,7 @@ import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -117,6 +118,18 @@ public class VideoDataService {
             data.setPublishStatus(VideoManageData.PUBLISH_DRAFT);
         }
         return videoDataRepository.save(data);
+    }
+
+    public Map<String, VideoData> getPublicByIds(Collection<String> ids) {
+        if (ids.isEmpty()) {
+            return Map.of();
+        }
+        Query query = Query.query(Criteria.where("_id").in(ids)
+                .and("auditStatus").is(VideoManageData.AUDIT_APPROVED)
+                .and("publishStatus").is(VideoManageData.PUBLISH_PUBLISHED));
+        return mongoTemplate.find(query, VideoManageData.class).stream()
+                .map(this::toPublicData)
+                .collect(Collectors.toMap(VideoData::getId, video -> video));
     }
 
     public VideoData getPublicById(String id) {

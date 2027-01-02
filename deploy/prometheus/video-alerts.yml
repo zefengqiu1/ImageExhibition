@@ -1,0 +1,37 @@
+groups:
+  - name: video-ranking
+    interval: 15s
+    rules:
+      - alert: VideoAnalyticsWorkerDown
+        expr: up{job="video-analytics-worker"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: 视频采集和排行服务连续一分钟无法抓取
+      - alert: VideoCollectorBehind
+        expr: video_collector_lag > 0 or increase(video_collector_records_total{outcome="batch_failure"}[2m]) > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: 检查 Kafka 消费进度、ClickHouse 写入和死信发送
+      - alert: VideoEventContractViolation
+        expr: increase(video_collector_records_total{outcome=~"conflicting_id|legacy|invalid_fields|invalid_contract|malformed"}[5m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "收到异常视频浏览事件 {{ $labels.outcome }}"
+      - alert: VideoViewPublishFailures
+        expr: increase(analytics_events_total{status="retryable",type="video_view"}[2m]) > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: 浏览上报存在未确认记录，请检查 API 到 MongoDB 和 Kafka 的连接
+      - alert: VideoRankingStale
+        expr: |
+          time() - video_rank_asof_seconds{period="realtime"} > 30
+          or time() - video_rank_asof_seconds{period="daily"} > 180
+          or time() - video_rank_asof_seconds{period="weekly"} > 900
+          or time() - video_rank_asof_seconds{period="monthly"} > 1800
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "视频排行榜 {{ $labels.period }} 统计时间已落后"

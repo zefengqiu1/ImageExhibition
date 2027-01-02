@@ -1,264 +1,104 @@
 package com.worker1.worker1.service;
 
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Autowired;
+import com.worker1.ranking.shared.RankPeriod;
+import com.worker1.ranking.shared.RankPeriod.Window;
+import com.worker1.ranking.shared.RankSnapshot;
+import com.worker1.ranking.shared.RankStore;
+import com.worker1.worker1.store.model.VideoData;
+import lombok.RequiredArgsConstructor;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.ZSetOperations;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
-import java.time.LocalDate;
-import java.time.YearMonth;
-import java.time.format.DateTimeFormatter;
-import java.time.temporal.WeekFields;
-import java.util.Collections;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.TimeUnit;
-import java.util.stream.Collectors;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.*;
 
-@Slf4j
+/**
+ * 查询端按 Redis 已发布的快照取分数，再批量补充当前可见的视频信息。
+ * 读取请求不会直接触发 ClickHouse 明细聚合，历史缓存未命中时由 Worker 异步恢复。
+ *
+ * @see RankStore#head(Window)
+ * @see RankStore#page(Window, RankSnapshot, String, int, int)
+ */
 @Service
+@RequiredArgsConstructor
 @ConditionalOnProperty(name = "feature.redis.enabled", havingValue = "true", matchIfMissing = true)
 public class VideoHotRankService {
+    private final RankStore store;
+    private final VideoDataService videos;
+    private final Clock clock;
 
-    @Autowired
-    private StringRedisTemplate redisTemplate;
+    public record RankItem(int rank, String videoId, long viewCount, String title, String description,
+                           String imageUrl, String category, String type, String status) {}
 
-    @Autowired(required = false)
-    private VideoViewEventProducer eventProducer;
+    // stale 表示本期更新已有延迟，partial 表示采集起点晚于窗口起点，两种情况可以独立发生。
+    public record RankResponse(boolean success, String type, String title, List<RankItem> data, int total,
+                               long asOf, long windowStart, long generatedAt, long version, boolean stale,
+                               long coverageStart, boolean partial) {}
 
-    //"video:rank:weekly:all:2026-W39"
-    //"video:rank:monthly:all:202609"
-    //"video:rank:weekly:movie:2026-W39"
-    private static final String REALTIME_KEY = "video:rank:realtime:";
-    private static final String DAILY_KEY = "video:rank:daily:";
-    private static final String WEEKLY_KEY = "video:rank:weekly:";
-    private static final String MONTHLY_KEY = "video:rank:monthly:";
-    private static final DateTimeFormatter DAY_FORMATTER = DateTimeFormatter.ofPattern("yyyyMMdd");
-    private static final DateTimeFormatter MONTH_FORMATTER = DateTimeFormatter.ofPattern("yyyyMM");
-    private static final long WEEKLY_HISTORY_TTL_DAYS = 180;
-    private static final long MONTHLY_HISTORY_TTL_DAYS = 540;
-    private static final Set<String> ALLOWED_CATEGORIES =
-            Set.of("movie", "drama", "variety", "all");
-
-    public void recordView(String videoId, String category) {
-        if (videoId == null || videoId.isBlank()) {
-            log.warn("跳过视频浏览记录: videoId 为空");
-            return;
+    public static class Unavailable extends RuntimeException {
+        public final boolean pending;
+        Unavailable(boolean pending) {
+            this.pending = pending;
         }
-
-        long now = System.currentTimeMillis();
-        String timestamp = String.valueOf(now / 60000);
-        String normalizedCategory = normalizeCategory(category);
-
-        if (eventProducer != null) {
-            eventProducer.sendViewEvent(videoId);
-        }
-
-        LocalDate today = LocalDate.now();
-        String dayKey = today.format(DAY_FORMATTER);
-        String weekKey = getIsoWeekKey(today);
-        String monthKey = YearMonth.from(today).format(MONTH_FORMATTER);
-        List<String> categories = "all".equals(normalizedCategory)
-                ? List.of("all") : List.of(normalizedCategory, "all");
-        for (String rankCategory : categories) {
-            recordRealtime(videoId, rankCategory, timestamp);
-            recordDaily(videoId, rankCategory, dayKey);
-            recordWeekly(videoId, rankCategory, weekKey);
-            recordMonthly(videoId, rankCategory, monthKey);
-        }
-
-        log.info("记录视频浏览: videoId={}, category={}, timestamp={}", videoId, normalizedCategory, timestamp);
     }
 
-    public List<HotVideo> getRealtimeTop(int topN, String category) {
-        int safeTopN = normalizeTopN(topN);
-        if (safeTopN == 0) {
-            return Collections.emptyList();
+    public RankResponse read(RankPeriod period, String history, int top, String category) {
+        if (top < 1 || top > 100 || !RankSnapshot.BOARDS.contains(category)) {
+            throw new IllegalArgumentException("top 需为 1 到 100，category 需为 all、movie、drama 或 variety");
         }
+        Instant now = clock.instant();
+        // 当前时间只用于定位哪个周期的 head。实际统计到哪一毫秒，以已发布的 head.asOf 为准。
+        Window window = history == null ? period.at(now) : period.history(history);
+        if (history != null && window.end() > now.toEpochMilli()) {
+            throw new IllegalArgumentException("只支持已经结束的历史周期");
+        }
+        for (int attempt = 0; attempt < 2; attempt++) {
+            RankSnapshot head = store.head(window).orElse(null);
+            // 历史请求必须读到覆盖整个周期的封榜版本，不能拿上期最后一次中途更新冒充封榜结果。
+            if (head == null || (history != null && head.asOf() != window.end())) break;
+            long age = now.toEpochMilli() - head.asOf();
+            // 拒绝未来截止时间、长度异常的五分钟窗口，以及起点不属于所请求自然周期的快照。
+            if (age < 0 || (period == RankPeriod.REALTIME
+                    ? head.asOf() - head.windowStart() != 300_000
+                    : head.windowStart() != window.start())) throw new Unavailable(false);
+            // 例如实时榜超过 30 秒标记 stale，超过 60 秒停止提供。已封榜的历史数据不受这两个阈值限制。
+            boolean stale = history == null && age > period.staleAfter * 1000L;
+            if (history == null && age > period.staleAfter * 2000L) throw new Unavailable(false);
+            List<RankItem> data = enrich(window, head, category, top);
+            // 读取途中版本被淘汰时，整次结果作废，最多从新 head 再读一次。合法空榜会直接返回空列表。
+            if (data == null) continue;
+            String title = history == null ? period.title : period == RankPeriod.WEEKLY ? "历史周榜" : "历史月榜";
+            return new RankResponse(true, period.type() + (history == null ? "" : "-history"), title, data,
+                    data.size(), head.asOf(), head.windowStart(), head.generatedAt(), head.version(), stale,
+                    head.coverageStart(), head.partial());
+        }
+        // 历史榜缺失时提交恢复请求。若已有无覆盖标记，直接告知暂不可用，避免提示用户一直等待。
+        if (history != null && !store.requestHistory(window, now.toEpochMilli())) throw new Unavailable(false);
+        boolean firstRun = period != RankPeriod.REALTIME && now.toEpochMilli() - window.start() <= (period.interval + 15) * 1000L;
+        throw new Unavailable(history != null || firstRun);
+    }
 
-        String normalizedCategory = normalizeCategory(category);
-        long now = System.currentTimeMillis() / 60000;
-        Map<String, Double> scoreMap = new HashMap<>();
-
-        for (int i = 0; i < 5; i++) {
-            String key = buildCategoryKey(REALTIME_KEY, normalizedCategory, String.valueOf(now - i));
-            Set<ZSetOperations.TypedTuple<String>> tuples =
-                    redisTemplate.opsForZSet().reverseRangeWithScores(key, 0, -1);
-
-            if (tuples != null) {
-                for (ZSetOperations.TypedTuple<String> tuple : tuples) {
-                    String videoId = tuple.getValue();
-                    Double score = tuple.getScore();
-                    if (videoId != null && score != null) {
-                        scoreMap.merge(videoId, score, Double::sum);
-                    }
-                }
+    private List<RankItem> enrich(Window window, RankSnapshot snapshot, String category, int top) {
+        List<RankItem> items = new ArrayList<>();
+        // 榜单生成后视频可能已下架。多取候选并批量核验当前可见性，不够 top 就从同一版本继续翻页。
+        int pageSize = Math.max(20, top * 2);
+        for (int offset = 0; offset < snapshot.counts().get(category);) {
+            var page = store.page(window, snapshot, category, offset, pageSize);
+            if (page.isEmpty()) return null;
+            var scores = page.get();
+            Map<String, VideoData> visible = videos.getPublicByIds(scores.stream().map(RankSnapshot.Score::videoId).toList());
+            // 按分数页的原顺序遍历，跳过不可见视频，再用已返回的数量生成连续名次。
+            for (var score : scores) {
+                VideoData video = visible.get(score.videoId());
+                if (video == null) continue;
+                items.add(new RankItem(items.size() + 1, score.videoId(), score.viewCount(), video.getTitle(),
+                        video.getDescription(), video.getImageUrl(), video.getCategory(), video.getType(), video.getStatus()));
+                if (items.size() == top) return items;
             }
+            offset += pageSize;
+            pageSize = Math.max(pageSize, 100);
         }
-
-        return scoreMap.entrySet().stream()
-                .sorted(Map.Entry.<String, Double>comparingByValue().reversed())
-                .limit(safeTopN)
-                .map(e -> new HotVideo(e.getKey(), e.getValue().longValue()))
-                .collect(Collectors.toList());
-    }
-
-    public List<HotVideo> getDailyTop(int topN, String category) {
-        String today = LocalDate.now().format(DAY_FORMATTER);
-        String key = buildCategoryKey(DAILY_KEY, normalizeCategory(category), today);
-        return getTopFromZSet(key, topN, "daily");
-    }
-
-    public List<HotVideo> getWeeklyTop(int topN, String category) {
-        String weekKey = getIsoWeekKey(LocalDate.now());
-        String key = buildCategoryKey(WEEKLY_KEY, normalizeCategory(category), weekKey);
-        return getTopFromZSet(key, topN, "weekly");
-    }
-
-    public List<HotVideo> getWeeklyTopByWeek(int topN, String category, String weekKey) {
-        String key = buildCategoryKey(WEEKLY_KEY, normalizeCategory(category), weekKey);
-        return getTopFromZSet(key, topN, "weekly-history");
-    }
-
-    public List<HotVideo> getMonthlyTop(int topN, String category) {
-        String monthKey = YearMonth.now().format(MONTH_FORMATTER);
-        String key = buildCategoryKey(MONTHLY_KEY, normalizeCategory(category), monthKey);
-        return getTopFromZSet(key, topN, "monthly");
-    }
-
-    public List<HotVideo> getMonthlyTopByMonth(int topN, String category, String monthKey) {
-        String key = buildCategoryKey(MONTHLY_KEY, normalizeCategory(category), monthKey);
-        return getTopFromZSet(key, topN, "monthly-history");
-    }
-
-    private List<HotVideo> getTopFromZSet(String key, int topN, String type) {
-        int safeTopN = normalizeTopN(topN);
-        if (safeTopN == 0) {
-            return Collections.emptyList();
-        }
-
-        Set<ZSetOperations.TypedTuple<String>> tuples =
-                redisTemplate.opsForZSet().reverseRangeWithScores(key, 0, safeTopN - 1);
-
-        if (tuples == null || tuples.isEmpty()) {
-            log.info("视频榜单读取: key={}, type={}, empty", key, type);
-            return Collections.emptyList();
-        }
-
-        List<HotVideo> result = tuples.stream()
-                .filter(t -> t.getValue() != null && t.getScore() != null)
-                .map(t -> new HotVideo(t.getValue(), t.getScore().longValue()))
-                .collect(Collectors.toList());
-
-        log.info("视频榜单读取: key={}, type={}, size={}", key, type, result.size());
-        return result;
-    }
-
-    private void recordRealtime(String videoId, String category, String timestamp) {
-        String windowKey = buildCategoryKey(REALTIME_KEY, category, timestamp);
-        redisTemplate.opsForZSet().incrementScore(windowKey, videoId, 1);
-        redisTemplate.expire(windowKey, 10, TimeUnit.MINUTES);
-        log.info("视频实时榜写入: key={}, videoId={}, category={}, minute={}", windowKey, videoId, category, timestamp);
-    }
-
-    private void recordDaily(String videoId, String category, String today) {
-        String key = buildCategoryKey(DAILY_KEY, category, today);
-        redisTemplate.opsForZSet().incrementScore(key, videoId, 1);
-        redisTemplate.expire(key, 7, TimeUnit.DAYS);
-        log.info("视频日榜写入: key={}, videoId={}, category={}, date={}", key, videoId, category, today);
-    }
-
-    private void recordWeekly(String videoId, String category, String weekKey) {
-        String key = buildCategoryKey(WEEKLY_KEY, category, weekKey);
-        redisTemplate.opsForZSet().incrementScore(key, videoId, 1);
-        redisTemplate.expire(key, WEEKLY_HISTORY_TTL_DAYS, TimeUnit.DAYS);
-        log.info("视频周榜写入: key={}, videoId={}, category={}, week={}", key, videoId, category, weekKey);
-    }
-
-    private void recordMonthly(String videoId, String category, String monthKey) {
-        String key = buildCategoryKey(MONTHLY_KEY, category, monthKey);
-        redisTemplate.opsForZSet().incrementScore(key, videoId, 1);
-        redisTemplate.expire(key, MONTHLY_HISTORY_TTL_DAYS, TimeUnit.DAYS);
-        log.info("视频月榜写入: key={}, videoId={}, category={}, month={}", key, videoId, category, monthKey);
-    }
-    private String buildCategoryKey(String prefix, String category, String suffix) {
-        return prefix + normalizeCategory(category) + ":" + suffix;
-    }
-
-    private String normalizeCategory(String category) {
-        if (category == null || category.isBlank()) {
-            return "all";
-        }
-        String normalized = category.trim().toLowerCase();
-        return ALLOWED_CATEGORIES.contains(normalized) ? normalized : "all";
-    }
-
-    private int normalizeTopN(int topN) {
-        return Math.max(topN, 0);
-    }
-
-
-
-
-
-
-
-    @Scheduled(cron = "0 0 * * * ?")
-    public void cleanExpiredRealtimeKeys() {
-        long now = System.currentTimeMillis() / 60000;
-        long threshold = now - 10;
-
-        Set<String> keys = redisTemplate.keys(REALTIME_KEY + "*");
-        if (keys != null) {
-            for (String key : keys) {
-                try {
-                    String timestamp = key.substring(key.lastIndexOf(':') + 1);
-                    if (Long.parseLong(timestamp) < threshold) {
-                        redisTemplate.delete(key);
-                        log.info("清理过期视频实时窗口: {}", key);
-                    }
-                } catch (NumberFormatException e) {
-                    log.warn("无效的视频实时榜 key: {}", key);
-                }
-            }
-        }
-    }
-
-    private String getIsoWeekKey(LocalDate date) {
-        WeekFields weekFields = WeekFields.ISO;
-        int week = date.get(weekFields.weekOfWeekBasedYear());
-        int year = date.get(weekFields.weekBasedYear());
-        return String.format("%d-W%02d", year, week);
-    }
-
-    public static class HotVideo {
-        private String videoId;
-        private Long viewCount;
-
-        public HotVideo(String videoId, Long viewCount) {
-            this.videoId = videoId;
-            this.viewCount = viewCount;
-        }
-
-        public String getVideoId() {
-            return videoId;
-        }
-
-        public void setVideoId(String videoId) {
-            this.videoId = videoId;
-        }
-
-        public Long getViewCount() {
-            return viewCount;
-        }
-
-        public void setViewCount(Long viewCount) {
-            this.viewCount = viewCount;
-        }
+        return items;
     }
 }

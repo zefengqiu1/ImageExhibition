@@ -10,7 +10,8 @@ grafana_image=grafana/grafana:12.4.2
 for image in "$exporter_image" "$prometheus_image" "$grafana_image"; do
     docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
 done
-docker run --rm -i --entrypoint promtool "$prometheus_image" check config /dev/stdin < deploy/prometheus/prometheus.yml
+docker run --rm -i --entrypoint promtool "$prometheus_image" check config --syntax-only /dev/stdin < deploy/prometheus/prometheus.yml
+docker run --rm -i --entrypoint promtool "$prometheus_image" check rules /dev/stdin < deploy/prometheus/video-alerts.yml
 
 # Older deployments used an anonymous /prometheus volume. Keep its history.
 prometheus_volume=prometheus_data
@@ -39,6 +40,7 @@ docker run -d --name redis-exporter --network "$NETWORK_NAME" --restart unless-s
 docker create --name "$PROMETHEUS_CONTAINER" --network "$NETWORK_NAME" --restart unless-stopped \
     -p 127.0.0.1:9090:9090 -v "$prometheus_volume:/prometheus" "$prometheus_image"
 docker cp deploy/prometheus/prometheus.yml "$PROMETHEUS_CONTAINER:/etc/prometheus/prometheus.yml"
+docker cp deploy/prometheus/video-alerts.yml "$PROMETHEUS_CONTAINER:/etc/prometheus/video-alerts.yml"
 docker start "$PROMETHEUS_CONTAINER"
 
 docker create --name "$GRAFANA_CONTAINER" --network "$NETWORK_NAME" --restart unless-stopped \

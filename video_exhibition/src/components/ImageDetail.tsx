@@ -21,12 +21,14 @@ export default function ImageDetail() {
   const viewTrackerRef = useRef<ViewTracker | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
     const fetchData = async () => {
       if (!id) return;
 
       try {
         setLoading(true);
         const response = await getVideoPost(decodeURIComponent(id));
+        if (cancelled) return;
         setData(response);
 
         viewTrackerRef.current = analytics.trackVideoView({
@@ -37,14 +39,16 @@ export default function ImageDetail() {
       } catch (error) {
         console.error('Failed to fetch video details:', error);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
 
     fetchData();
 
     return () => {
+      cancelled = true;
       viewTrackerRef.current?.updateDuration();
+      viewTrackerRef.current = null;
     };
   }, [id]);
 

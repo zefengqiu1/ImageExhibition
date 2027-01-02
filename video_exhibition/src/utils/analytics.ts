@@ -19,6 +19,7 @@ interface PageViewEvent {
 }
 
 interface VideoViewEvent {
+  eventId: string;
   eventType: 'video_view';
   videoId: string;
   videoTitle: string;
@@ -29,6 +30,7 @@ interface VideoViewEvent {
 }
 
 interface SearchEvent {
+  eventId: string;
   eventType: 'search';
   keyword: string;
   resultCount: number;
@@ -41,15 +43,27 @@ interface SearchEvent {
   timestamp: number;
 }
 
-type AnalyticsEvent = PageViewEvent | VideoViewEvent | SearchEvent;
+type AnalyticsEvent = VideoViewEvent | SearchEvent;
 type PageType = PageViewEvent['pageType'];
+
+interface PendingEvent {
+  event: AnalyticsEvent;
+  attempts: number;
+  readyAt: number;
+}
+
+interface Receipt {
+  index: number;
+  eventId: string;
+  status: 'accepted' | 'rejected' | 'retryable';
+}
 
 class Analytics {
   private endpoint = '/api/analytics/track';
   private userInfo: UserInfo;
-  private eventQueue: AnalyticsEvent[] = [];
-  private flushInterval = 5000; // 5秒批量发送
-  private maxQueueSize = 20;
+  private eventQueue: PendingEvent[] = [];
+  private inFlight = false;
+  private timer?: number;
 
   private toDurationSeconds(startTimestampMs: number) {
     const elapsedMs = Date.now() - startTimestampMs;
@@ -58,7 +72,6 @@ class Analytics {
 
   constructor() {
     this.userInfo = this.initUserInfo();
-    this.startAutoFlush();
     this.setupBeforeUnload();
   }
 
@@ -132,9 +145,12 @@ class Analytics {
     videoTitle: string;
     category: string;
   }) {
+    // 一次新浏览只在这里生成一次 UUID 和发生时间。后续发送失败时复用整个事件，
+    // 这样 Worker 收到重投消息后，ClickHouse 仍能在同一时间窗口内按 event_id 计一次。
     const event: VideoViewEvent = {
       eventType: 'video_view',
       ...videoData,
+      eventId: uuidv4(),
       timestamp: Date.now()
     };
     this.addEvent(event);
@@ -144,11 +160,9 @@ class Analytics {
     return {
       updateDuration: () => {
         event.viewDuration = this.toDurationSeconds(startTime);
-        console.log('Updated view duration:', event.viewDuration);
       },
       updateScrollDepth: (depth: number) => {
         event.scrollDepth = depth;
-        console.log('Updated scroll depth:', event.scrollDepth);
       }
     };
   }
@@ -165,6 +179,7 @@ class Analytics {
     const event: SearchEvent = {
       eventType: 'search',
       ...searchData,
+      eventId: uuidv4(),
       filters: searchData.filters || {},
       timestamp: Date.now()
     };
@@ -182,43 +197,56 @@ class Analytics {
   }
 
   private addEvent(event: AnalyticsEvent) {
-    this.eventQueue.push(event);
+    this.eventQueue.push({ event, attempts: 0, readyAt: Date.now() });
+    this.schedule();
+  }
 
-    this.flush();
-
-    // 队列满了立即发送
-    if (this.eventQueue.length >= this.maxQueueSize) {
-      this.flush();
-    }
+  private schedule() {
+    if (this.inFlight || !this.eventQueue.length) return;
+    this.eventQueue.sort((a, b) => a.readyAt - b.readyAt);
+    this.eventQueue.length = Math.min(this.eventQueue.length, 200);
+    window.clearTimeout(this.timer);
+    this.timer = window.setTimeout(() => this.flush(), Math.max(0, this.eventQueue[0].readyAt - Date.now()));
   }
 
   private async flush() {
-    if (this.eventQueue.length === 0) return;
-
-    const events = [...this.eventQueue];
-    this.eventQueue = [];
-
+    if (this.inFlight) return;
+    const now = Date.now();
+    const batch = this.eventQueue.splice(0, Math.min(20, this.eventQueue.filter(p => p.readyAt <= now).length));
+    if (!batch.length) return this.schedule();
+    this.inFlight = true;
+    const events = batch.map(p => p.event);
+    let retry = batch;
     try {
-      await axios.post(this.endpoint, {
-        userInfo: this.userInfo,
-        events
+      const { data } = await axios.post<{ results: Receipt[] }>(
+        this.endpoint, { userInfo: this.userInfo, events }, { timeout: 6000 },
+      );
+      // 同一批可能部分成功。只有序号和事件 ID 都匹配的回执才可信，已接收或明确拒绝的事件结束重试。
+      retry = batch.filter(({ event }, index) => {
+        const receipt = data?.results?.[index];
+        return !receipt || receipt.index !== index || receipt.eventId !== event.eventId ||
+          (receipt.status !== 'accepted' && receipt.status !== 'rejected');
       });
-    } catch (error) {
-      console.error('Analytics tracking failed:', error);
-      // 失败了重新加入队列
-      this.eventQueue.unshift(...events);
+    } catch {
+      // 请求超时时 Kafka 可能已经收到了消息。保留初始的 retry = batch，按原 ID 和原时间重发。
+    } finally {
+      // 只更新重试次数和下次发送时间，最多重试 5 次，依次等待 1、2、4、8、16 秒。
+      retry.forEach(p => {
+        if (p.attempts < 5) {
+          this.eventQueue.push({ ...p, attempts: p.attempts + 1, readyAt: Date.now() + 1000 * 2 ** p.attempts });
+        }
+      });
+      this.inFlight = false;
+      this.schedule();
     }
   }
 
-  private startAutoFlush() {
-    setInterval(() => {
-      this.flush();
-    }, this.flushInterval);
-  }
-
   private setupBeforeUnload() {
-    window.addEventListener('beforeunload', () => {
-      this.flush();
+    window.addEventListener('pagehide', () => {
+      if (!this.eventQueue.length || !navigator.sendBeacon) return;
+      const events = this.eventQueue.slice(0, 20).map(p => p.event);
+      const body = new Blob([JSON.stringify({ userInfo: this.userInfo, events })], { type: 'application/json' });
+      navigator.sendBeacon(axios.getUri({ url: this.endpoint }), body);
     });
   }
 }

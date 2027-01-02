@@ -101,6 +101,60 @@
       "datasource": {"type":"prometheus","uid":"exhibition-prometheus"},
       "targets": [{"refId":"A","expr":"sum(rate(http_server_requests_seconds_sum{job=\"backend\",uri!~\"/actuator/.*\"}[$__rate_interval])) / (sum(rate(http_server_requests_seconds_count{job=\"backend\",uri!~\"/actuator/.*\"}[$__rate_interval])) > 0)","legendFormat":"平均耗时"}],
       "fieldConfig": {"defaults":{"unit":"s","min":0,"noValue":"暂无请求"},"overrides":[]}
+    },
+    {
+      "id": 11,
+      "title": "视频浏览 · Kafka 上报确认",
+      "type": "timeseries",
+      "gridPos": {"x":0,"y":28,"w":12,"h":8},
+      "datasource": {"type":"prometheus","uid":"exhibition-prometheus"},
+      "targets": [{"refId":"A","expr":"sum by (status) (rate(analytics_events_total{job=\"backend\",type=\"video_view\"}[$__rate_interval]))","legendFormat":"{{status}}"}],
+      "fieldConfig": {"defaults":{"unit":"ops","min":0},"overrides":[]}
+    },
+    {
+      "id": 12,
+      "title": "视频浏览 · 采集结果",
+      "type": "timeseries",
+      "gridPos": {"x":12,"y":28,"w":12,"h":8},
+      "datasource": {"type":"prometheus","uid":"exhibition-prometheus"},
+      "targets": [{"refId":"A","expr":"sum by (outcome) (rate(video_collector_records_total{job=\"video-analytics-worker\"}[$__rate_interval]))","legendFormat":"{{outcome}}"}],
+      "fieldConfig": {"defaults":{"unit":"ops","min":0},"overrides":[]}
+    },
+    {
+      "id": 13,
+      "title": "视频浏览 · 采样时未提交的消息数",
+      "type": "timeseries",
+      "gridPos": {"x":0,"y":36,"w":12,"h":8},
+      "datasource": {"type":"prometheus","uid":"exhibition-prometheus"},
+      "targets": [{"refId":"A","expr":"video_collector_lag{job=\"video-analytics-worker\"} >= 0","legendFormat":"未提交"}],
+      "fieldConfig": {"defaults":{"unit":"short","min":0},"overrides":[]}
+    },
+    {
+      "id": 14,
+      "title": "排行榜 · 距统计截止时间",
+      "type": "timeseries",
+      "gridPos": {"x":12,"y":36,"w":12,"h":8},
+      "datasource": {"type":"prometheus","uid":"exhibition-prometheus"},
+      "targets": [{"refId":"A","expr":"time() - (video_rank_asof_seconds{job=\"video-analytics-worker\"} > 0)","legendFormat":"{{period}}"}],
+      "fieldConfig": {"defaults":{"unit":"s","min":0},"overrides":[]}
+    },
+    {
+      "id": 15,
+      "title": "排行榜 · 任务平均耗时",
+      "type": "timeseries",
+      "gridPos": {"x":0,"y":44,"w":12,"h":8},
+      "datasource": {"type":"prometheus","uid":"exhibition-prometheus"},
+      "targets": [{"refId":"A","expr":"sum by (period) (rate(video_rank_run_seconds_sum{job=\"video-analytics-worker\",status=\"success\"}[$__rate_interval])) / (sum by (period) (rate(video_rank_run_seconds_count{job=\"video-analytics-worker\",status=\"success\"}[$__rate_interval])) > 0)","legendFormat":"{{period}}"}],
+      "fieldConfig": {"defaults":{"unit":"s","min":0},"overrides":[]}
+    },
+    {
+      "id": 16,
+      "title": "ClickHouse · 每秒读取字节数",
+      "type": "timeseries",
+      "gridPos": {"x":12,"y":44,"w":12,"h":8},
+      "datasource": {"type":"prometheus","uid":"exhibition-prometheus"},
+      "targets": [{"refId":"A","expr":"sum by (operation) (rate(video_clickhouse_read_bytes_total{job=\"video-analytics-worker\"}[$__rate_interval]))","legendFormat":"{{operation}}"}],
+      "fieldConfig": {"defaults":{"unit":"Bps","min":0},"overrides":[]}
     }
   ]
 }

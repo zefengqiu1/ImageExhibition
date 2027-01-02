@@ -1,6 +1,9 @@
 global:
   scrape_interval: 15s
 
+rule_files:
+  - /etc/prometheus/video-alerts.yml
+
 scrape_configs:
   - job_name: backend
     metrics_path: /actuator/prometheus
@@ -9,6 +12,14 @@ scrape_configs:
           - backend:8081
         labels:
           application: worker1
+          namespace: image-exhibition
+
+  - job_name: video-analytics-worker
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["worker:8082"]
+        labels:
+          application: video-analytics-worker
           namespace: image-exhibition
 
   - job_name: redis
